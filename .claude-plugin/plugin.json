@@ -1,0 +1,9 @@
+{
+  "name": "better-geo",
+  "displayName": "Better Geo",
+  "version": "0.1.0",
+  "description": "Geospatial assistant for Earth Engine, remote sensing, GeoAI and Python GIS: offline lookup of 2,000 datasets, 990 Earth Engine functions and 5,900 projections, plus automatic script checks.",
+  "author": { "name": "Athithiyan" },
+  "license": "MIT",
+  "keywords": ["geospatial", "gis", "earth-engine", "remote-sensing", "geoai", "geopandas", "rasterio"]
+}

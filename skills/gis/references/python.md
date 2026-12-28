@@ -1,0 +1,42 @@
+# Python geospatial stack
+
+## Which tool
+| Need | Use |
+|---|---|
+| Vector up to a few million features | GeoPandas with pyogrio; `read_file(..., bbox=, columns=, use_arrow=True)` |
+| Larger, or a remote GeoParquet | DuckDB spatial: push the bbox and column filter into the query |
+| Raster windows and warps | rasterio |
+| Raster cubes and time series | xarray with rioxarray and dask; load from STAC with odc-stac |
+| Zonal statistics | exactextract: it weights partial pixels and is far faster than rasterstats |
+| Clusters and spatial statistics | PySAL (`esda`, `libpysal`, `spreg`) |
+| Networks | OSMnx to fetch, NetworkX or igraph to solve |
+
+## Environment
+Install the whole stack from one channel, conda-forge or pip wheels. Mixing them loads two copies of GDAL and causes most import and "PROJ database" errors. `geo.py env` shows the bundled GDAL versions.
+
+## Speed and memory
+- Reproject once. Use a spatial join (it has an index), not a double loop. `sindex.query` helps for custom logic.
+- Read rasters in blocks (`src.block_windows()`), or open with `chunks=` aligned to the file's tiles.
+- Read cloud-optimised GeoTIFFs in place with a window; do not download them. Before many remote reads: `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`, `GDAL_HTTP_MULTIRANGE=YES`, `VSI_CACHE=TRUE`.
+- Store vectors as GeoParquet and rasters as COG with DEFLATE or ZSTD: predictor 2 for integers, 3 for floats.
+
+## Correctness
+- Mask nodata on read (`masked=True`), and cast integers to float32 before computing an index.
+- Align grids before raster arithmetic (`rio.reproject_match`). Categorical data uses nearest or mode, never bilinear.
+- `set_crs` labels, `to_crs` transforms. Using the wrong one moves the data.
+- Check `is_valid` before an overlay; repair with `make_valid()` and compare total area before and after.
+- After any join, compare row counts: points on a shared edge match twice.
+- Slope and distance need a projected CRS with vertical and horizontal units the same.
+
+## Sentinel-2 from STAC, no Earth Engine account
+```python
+import pystac_client, odc.stac
+items = pystac_client.Client.open('https://earth-search.aws.element84.com/v1').search(
+    collections=['sentinel-2-c1-l2a'], bbox=BBOX, datetime=DATES,
+    query={'eo:cloud_cover': {'lt': 30}}).item_collection()
+ds = odc.stac.load(items, bands=['red', 'nir', 'scl'], bbox=BBOX, crs=UTM, resolution=10,
+                   groupby='solar_day', chunks={'x': 2048, 'y': 2048})
+clear = ds.scl.isin([4, 5, 6, 7])                 # vegetation, bare, water, unclassified
+band = items[0].assets['red'].extra_fields['raster:bands'][0]   # scale and offset differ by item
+```
+Apply that scale and offset. After processing baseline 04.00 the -0.1 offset is already applied to some items and not to others.

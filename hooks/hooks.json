@@ -1,0 +1,18 @@
+{
+  "description": "Checks a geospatial script right after Claude writes it. Prints nothing when the script is fine.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/skills/gis/scripts/geo.py", "hook"],
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

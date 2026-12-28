@@ -1,0 +1,12 @@
+{
+  "name": "better-geo",
+  "description": "Geospatial assistant plugin",
+  "owner": { "name": "Athithiyan" },
+  "plugins": [
+    {
+      "name": "better-geo",
+      "source": "./",
+      "description": "Geospatial assistant for Earth Engine, remote sensing, GeoAI and Python GIS"
+    }
+  ]
+}
