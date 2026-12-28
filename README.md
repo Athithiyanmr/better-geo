@@ -18,7 +18,7 @@ claude plugin install better-geo@better-geo
 From GitHub, once it is published there:
 
 ```
-claude plugin marketplace add OWNER/better-geo
+claude plugin marketplace add Athithiyanmr/better-geo
 claude plugin install better-geo@better-geo
 ```
 
