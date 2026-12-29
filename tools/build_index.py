@@ -18,6 +18,7 @@ DATA = pathlib.Path(__file__).resolve().parent.parent / "skills" / "gis" / "data
 STAC = "https://storage.googleapis.com/earthengine-stac/catalog/catalog.json"
 ALGORITHMS = "https://raw.githubusercontent.com/google/earthengine-api/master/python/ee/tests/algorithms.json"
 AWS = "https://codeload.github.com/awslabs/open-data-registry/tar.gz/refs/heads/main"
+OPEN_STAC = {"pc": "https://planetarycomputer.microsoft.com/api/stac/v1", "es": "https://earth-search.aws.element84.com/v1"}
 AWS_TAGS = {
     "satellite imagery", "earth observation", "geospatial", "climate", "weather", "elevation", "lidar",
     "land cover", "land", "mapping", "oceans", "hydrology", "precipitation", "soil moisture", "air quality",
@@ -176,8 +177,34 @@ def aws():
     write("aws_datasets.jsonl", sorted(rows, key=lambda r: r["id"]))
 
 
+def open_collections():
+    """Collections that can be read without an account, from two open STAC catalogues."""
+    rows = []
+    for short, api in OPEN_STAC.items():
+        for c in json.loads(fetch(api + "/collections"))["collections"]:
+            bands = []
+            for name, asset in (c.get("item_assets") or {}).items():
+                if not {"data", "reflectance", "temperature"} & set(asset.get("roles") or ["data"]):
+                    continue
+                if name.endswith("-jp2"):
+                    continue
+                first = (asset.get("raster:bands") or [{}])[0]
+                row = {"n": name, "d": flat(asset.get("description") if len(asset.get("title", "")) < 4 else asset.get("title"), 70), "u": first.get("unit"),
+                       "s": first.get("scale"), "o": first.get("offset"), "g": first.get("spatial_resolution")}
+                bands.append({k: v for k, v in row.items() if v not in (None, "")})
+            summary, (start, end) = c.get("summaries") or {}, c["extent"]["temporal"]["interval"][0]
+            sizes = [v for v in (summary.get("gsd") or []) if isinstance(v, (int, float))] or [b["g"] for b in bands if isinstance(b.get("g"), (int, float))]
+            pays = short == "es" and (c["id"] in ("landsat-c2-l2", "sentinel-1-grd", "naip", "sentinel-2-l1c"))
+            row = {"id": f"{short}:{c['id']}", "t": c.get("title"), "k": "collection", "from": (start or "")[:10], "to": (end or "")[:10],
+                   "bbox": [round(v, 1) for v in c["extent"]["spatial"]["bbox"][0]][:4], "gsd": min(sizes) if sizes else None, "tags": c.get("keywords", []),
+                   "d": flat(c.get("msft:short_description") or c.get("description"), 260), "b": bands[:60], "lic": None if c.get("license") in ("proprietary", "various") else c.get("license"),
+                   "acc": "requester pays" if pays else "account needed" if c.get("msft:requires_account") else None}
+            rows.append({k: v for k, v in row.items() if v not in (None, "", [])})
+    write("open_collections.jsonl", sorted(rows, key=lambda r: r["id"]))
+
+
 if __name__ == "__main__":
     DATA.mkdir(exist_ok=True)
-    for step in (gee, functions, crs, aws):
+    for step in (gee, functions, crs, aws, open_collections):
         step()
     (DATA / "BUILT").write_text(datetime.date.today().isoformat() + "\n")

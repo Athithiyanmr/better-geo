@@ -6,7 +6,7 @@
     {
       "name": "better-geo",
       "source": "./",
-      "description": "Geospatial assistant for Earth Engine, remote sensing, GeoAI and Python GIS"
+      "description": "Geospatial assistant for remote sensing, GeoAI, Python GIS and Earth Engine, with open data first"
     }
   ]
 }

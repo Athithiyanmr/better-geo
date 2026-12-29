@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Compact geospatial lookups for Claude. Standard library only; prints a few lines per answer.
 
-  geo.py data QUERY... [--source gee|aws|portal] [--at LON,LAT] [--max-gsd M] [--year Y] [-n 5]
+  geo.py data QUERY... [--source open|gee] [--at LON,LAT] [--max-gsd M] [--year Y] [-n 5]
   geo.py dataset ID [--band NAME] [--live]   bands, scale, offset, QA bits, dates, licence, citation
   geo.py fn NAME                             Earth Engine function signature
   geo.py crs LON LAT | W S E N | CODE | TEXT which projection to use
+  geo.py review FILE                         what a script does, its mistakes, and the points to settle ('-' reads pasted code)
   geo.py check FILE...                       find mistakes in a script or notebook
+  geo.py scenes landsat|s2|s1 --at LON LAT --km 20 --from 2024-01-01 --to 2024-12-31 [--months 3-5] [--cloud 30]
+  geo.py recipe [NAME --to DIR]              ready-made analyses on open data; --to copies one out
   geo.py inspect FILE                        summarise a raster or vector file and its problems
   geo.py env                                 versions of installed geospatial packages
 """
@@ -16,6 +19,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geocheck import GEO_HINT, Checker, load_code  # noqa: E402
@@ -51,19 +55,26 @@ ALIASES = {
     "COPERNICUS/S2_SR_HARMONIZED": "sentinel-2 surface reflectance multispectral optical imagery l2a",
     "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED": "sentinel-2 cloud mask cloud score",
     "COPERNICUS/S1_GRD": "sentinel-1 sar radar backscatter flood",
-    "ESA/WorldCover/v200": "landcover 10m global",
-    "GOOGLE/DYNAMICWORLD/V1": "landcover 10m near real time",
+    "ESA/WorldCover/v200": "landcover land cover map 10m global",
+    "JRC/GSW1_4/GlobalSurfaceWater": "surface water occurrence permanent",
+    "GOOGLE/DYNAMICWORLD/V1": "landcover near real time",
     "WorldPop/GP/100m/R2025A/v1/pop": "population gridded 100m",
     "NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG": "nighttime lights monthly",
     "NOAA/VIIRS/DNB/ANNUAL_V22": "nighttime lights annual",
     "MODIS/061/MOD13Q1": "ndvi vegetation index 250m",
     "MODIS/061/MOD16A2GF": "evapotranspiration",
+    "es:sentinel-2-l2a": "sentinel-2 surface reflectance multispectral optical imagery ndvi 10m", "es:sentinel-2-c1-l2a": "sentinel-2 surface reflectance multispectral optical",
+    "pc:sentinel-2-l2a": "sentinel-2 surface reflectance multispectral optical", "pc:landsat-c2-l2": "landsat 8 9 7 5 surface reflectance surface temperature thermal 30m",
+    "pc:sentinel-1-grd": "sentinel-1 sar radar backscatter flood", "es:cop-dem-glo-30": "elevation terrain slope 30m global", "pc:modis-11A1-061": "surface temperature daily 1km",
+    "pc:modis-13Q1-061": "ndvi vegetation index 250m", "pc:modis-64A1-061": "burn burned area fire monthly", "pc:ms-buildings": "buildings footprints", "pc:hls2-s30": "sentinel-2 landsat harmonized 30m",
 }
 # First choice when several products answer the same need
 PREFERRED = {
+    "es:sentinel-2-l2a", "pc:landsat-c2-l2", "pc:sentinel-1-grd", "es:cop-dem-glo-30", "pc:modis-11A1-061", "pc:modis-13Q1-061", "pc:modis-64A1-061", "pc:modis-16A3GF-061", "pc:ms-buildings",
+    "portal:overture", "open:alphaearth", "open:worldcover", "open:surface-water", "open:forest-change", "open:era5", "open:chirps3", "open:worldpop",
     "COPERNICUS/S2_SR_HARMONIZED", "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED", "COPERNICUS/S1_GRD", "LANDSAT/LC08/C02/T1_L2",
     "LANDSAT/LC09/C02/T1_L2", "COPERNICUS/DEM/GLO30_2024_1", "ESA/WorldCover/v200", "GOOGLE/DYNAMICWORLD/V1", "ECMWF/ERA5_LAND/DAILY_AGGR",
-    "ECMWF/ERA5_LAND/HOURLY", "UCSB-CHG/CHIRPS/DAILY", "UCSB-CHC/CHIRPS/V3/DAILY_SAT", "MODIS/061/MOD13Q1", "MODIS/061/MOD11A1",
+    "ECMWF/ERA5_LAND/HOURLY", "UCSB-CHC/CHIRPS/V3/DAILY_SAT", "UCSB-CHC/CHIRPS/V3/DAILY_RNL", "MODIS/061/MOD13Q1", "MODIS/061/MOD11A1",
     "MODIS/061/MCD64A1", "JRC/GSW1_4/GlobalSurfaceWater", "GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL", "UMD/hansen/global_forest_change_2025_v1_13", "WorldPop/GP/100m/R2025A/v1/pop", "NASA/HLS/HLSS30/v002", "NASA/HLS/HLSL30/v002",
     "GOOGLE/Research/open-buildings/v3/polygons", "WM/geoLab/geoBoundaries/600/ADM1", "NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG", "NOAA/VIIRS/DNB/ANNUAL_V22", "MODIS/061/MOD16A2GF",
 }
@@ -81,13 +92,7 @@ def words(text):
 
 def search(query, source=None, at=None, max_gsd=None, year=None, n=5):
     terms = [(w, SYNONYMS.get(w, w)) for w in words(query)]
-    docs = []
-    if source in (None, "gee"):
-        docs += rows("gee_datasets.jsonl")
-    if source in (None, "portal"):
-        docs += rows("portals.jsonl")
-    if source in (None, "aws"):
-        docs += rows("aws_datasets.jsonl")
+    docs = [d for name in ("gee_datasets", "portals", "open_collections", "aws_datasets") for d in rows(name + ".jsonl")]
     fields = []
     for d in docs:
         fields.append((
@@ -104,6 +109,8 @@ def search(query, source=None, at=None, max_gsd=None, year=None, n=5):
     idf = {t: math.log(1 + len(docs) / (1 + sum(any(m) for m in ms))) for t, ms in matches.items()}
     out = []
     for i, d in enumerate(docs):
+        if source and (source == "gee") != ("/" in d["id"].partition(":")[0]):
+            continue
         if at and d.get("bbox") and not (d["bbox"][0] <= at[0] <= d["bbox"][2] and d["bbox"][1] <= at[1] <= d["bbox"][3]):
             continue
         if max_gsd and not (d.get("gsd") and d["gsd"] <= max_gsd):
@@ -121,14 +128,23 @@ def search(query, source=None, at=None, max_gsd=None, year=None, n=5):
         if d.get("st") == "deprecated":
             score *= 0.15
         if d["id"] in PREFERRED:
-            score *= 1.6
-        if d["id"].startswith("portal:"):
-            score *= 1.2
-        elif d["id"].startswith("aws:"):
+            score *= 2.2
+        place = d["id"].partition(":")[0]
+        if source != "gee" and "/" in place:
+            score *= 0.45  # Earth Engine needs an account: it fills in where the open sources have nothing as good
+        elif d.get("acc"):
+            score *= 0.4
+        elif d.get("to") and d["to"][:4] < str(int(built()[:4]) - 3) and "global" not in d.get("tags", []):
+            score *= 0.5  # an archive that stopped years ago
+        elif place == "aws":
             score *= 0.6
         out.append((score, d))
     out.sort(key=lambda x: -x[0])
     return [d for _, d in out[:n]]
+
+
+TABLES = {"aws": "aws_datasets.jsonl", "portal": "portals.jsonl", "open": "portals.jsonl", "pc": "open_collections.jsonl", "es": "open_collections.jsonl"}
+APIS = {"pc": "https://planetarycomputer.microsoft.com/api/stac/v1", "es": "https://earth-search.aws.element84.com/v1"}
 
 
 def cmd_data(a):
@@ -138,7 +154,7 @@ def cmd_data(a):
         print("No match. Use fewer or broader words, or drop a filter.")
         return 1
     for d in found:
-        if d["id"].startswith("portal:"):
+        if d["id"].startswith(("portal:", "open:")):
             print(f"{d['id']} | {d['t']} | {d['lic']}\n  {d['d']}")
             continue
         if d["id"].startswith("aws:"):
@@ -147,6 +163,8 @@ def cmd_data(a):
             continue
         facts = [f"{d['gsd']:g} m" if d.get("gsd") else "", f"{d.get('from', '?')[:7]}..{d.get('to', 'now')[:7]}", d.get("k", ""),
                  "DEPRECATED -> " + d.get("next", "no successor") if d.get("st") == "deprecated" else ""]
+        place = d["id"].partition(":")[0]
+        facts.append((d.get("acc") or "open, no account") if place in APIS else "Earth Engine account needed")
         print(f"{d['id']} | {d['t']} | " + ", ".join(f for f in facts if f))
     print(f"(catalogue of {built()}; 'dataset ID' gives bands, scale and QA bits)")
     return 0
@@ -154,18 +172,15 @@ def cmd_data(a):
 
 # ------------------------------------------------------------- dataset detail
 def cmd_dataset(a):
-    name = "gee_datasets.jsonl"
-    if a.id.startswith("aws:"):
-        name = "aws_datasets.jsonl"
-    elif a.id.startswith("portal:"):
-        name = "portals.jsonl"
+    place = a.id.partition(":")[0]
+    name = TABLES.get(place, "gee_datasets.jsonl")
     table = {d["id"]: d for d in rows(name)}
     d = table.get(a.id) or next((v for k, v in table.items() if k.lower() == a.id.lower()), None)
     if not d:
         import difflib
         print(f"Unknown id '{a.id}'. Closest: " + (", ".join(difflib.get_close_matches(a.id, table, 4, 0.5)) or "none; try 'data'"))
         return 1
-    if name != "gee_datasets.jsonl":
+    if name in ("aws_datasets.jsonl", "portals.jsonl"):
         for key, value in d.items():
             print(f"{key}: {value if not isinstance(value, list) else json.dumps(value)}")
         return 0
@@ -179,11 +194,11 @@ def cmd_dataset(a):
         print(f"{d['id']} [{d['k']}] {d['t']}")
         if d.get("st") == "deprecated":
             print("DEPRECATED. Use: " + d.get("next", "see catalogue"))
-        end = f"{d.get('to', '?')} as of {built()}"
-        if a.live:
+        end = f"{d.get('to', 'now' if place in APIS else '?')} as of {built()}"
+        if a.live and place not in APIS:
             end = live_end(d["id"]) or end + " (live check failed)"
         print(f"dates {d.get('from', '?')} to {end} | pixel {d.get('gsd', '?')} m | bbox {d.get('bbox')}")
-        print(f"licence {d.get('lic', '?')}: {cut(d.get('terms', ''), 140)}" + (f" | doi {d['doi']}" if d.get("doi") else ""))
+        print(f"licence {d.get('lic', 'on the catalogue page')}: {cut(d.get('terms', ''), 140)}" + (f" | doi {d['doi']}" if d.get("doi") else ""))
     limit = 30
     for b in bands[:limit]:
         bit = [f"x{b['s']:g}" if isinstance(b.get("s"), (int, float)) else "", f"{b['o']:+g}" if isinstance(b.get("o"), (int, float)) else "",
@@ -200,7 +215,12 @@ def cmd_dataset(a):
         print(f"  … {len(bands) - limit} more, e.g. {bands[-1]['n']} (--band to filter)")
     if d.get("f") and not a.band:
         print("properties: " + ", ".join(d["f"][:25]) + (" …" if len(d["f"]) > 25 else ""))
-    if not a.band:
+    if place in APIS:
+        print(f"STAC {APIS[place]} collection '{d['id'][3:]}' | " + d.get("acc", "no account") + ("; sign links with planetary_computer.sign_inplace" if place == "pc" else ""))
+        if "sentinel-2" in d["id"]:
+            print({"es:sentinel-2-c1-l2a": "offset: reflectance = DN * 0.0001 - 0.1 at every date", "es:sentinel-2-l2a": "offset: subtract 0.1 only where earthsearch:boa_offset_applied is false; the offset listed per band is not reliable"}.get(
+                d["id"], "offset: reflectance = DN * 0.0001 - 0.1 from processing baseline 04.00 (25 January 2022)"))
+    elif not a.band:
         print("page: https://developers.google.com/earth-engine/datasets/catalog/" + d["id"].replace("/", "_"))
     return 0
 
@@ -300,13 +320,46 @@ def cmd_crs(a):
 
 # ----------------------------------------------------------------------- check
 def checker():
-    return Checker({d["id"]: d for d in rows("gee_datasets.jsonl")}, json.loads((DATA / "ee_client.json").read_text()))
+    return Checker({d["id"]: d for d in rows("gee_datasets.jsonl")}, json.loads((DATA / "ee_client.json").read_text()), built())
+
+
+def pasted():
+    """Code from standard input, with its language guessed."""
+    code = sys.stdin.read()
+    script = re.search(r"^\s*(?:var|let|const|function)\s|\bMap\.(?:addLayer|centerObject)\(|;\s*$", code, re.M)
+    python = re.search(r"^\s*(?:import|from)\s+\w|^\s*def\s+\w+\(|\bee\.Initialize", code, re.M)
+    return code, "js" if script and not python else "py"
+
+
+def cmd_review(a):
+    code, lang = pasted() if a.file == "-" else load_code(a.file)
+    c = checker()
+    r = c.review(code, lang)
+    kind = ("Earth Engine " if re.search(r"\bee\.[A-Z]", code) else "") + {"js": "JavaScript", "py": "Python"}[lang]
+    table = c.datasets
+    data = [f"{d} ({table[d].get('gsd', '?')} m, {table[d].get('from', '?')[:4]}-{table[d].get('to', 'now')[:4]})" for d in r["data"][:6]]
+    print(f"{kind}, {code.count(chr(10)) + 1} lines" + (" | does: " + ", ".join(r["tasks"]) if r["tasks"] else "") + (" | data: " + "; ".join(data) if data else ""))
+    if not GEO_HINT.search(code):
+        print("! no geospatial library recognised: these checks do not apply")
+    for title, levels in (("CHANGES THE RESULT OR FAILS", ("ERROR", "WARN")), ("SLOWER, OR HARDER TO REPEAT", ("INFO",))):
+        some = [f for f in r["findings"] if f[1] in levels]
+        if some:
+            print(title)
+            for line, level, message in some[:25]:
+                print(f"  line {line}: {message}")
+    if not r["findings"]:
+        print("no known mistake found by the checker")
+    if r["look"]:
+        print("SETTLE THESE BY READING THE SCRIPT (nothing in it shows they were handled)")
+        for text in r["look"]:
+            print("  - " + text)
+    return 0
 
 
 def cmd_check(a):
     c, worst = checker(), 0
     for path in a.files:
-        found = c.run(*load_code(path))
+        found = c.run(*(pasted() if path == "-" else load_code(path)))
         for line, level, message in found:
             print(f"{path}:{line} {level} {message}")
             worst = max(worst, level == "ERROR")
@@ -315,22 +368,96 @@ def cmd_check(a):
     return worst
 
 
+def just_written(event):
+    """Scripts this tool call saved. A shell command can save one too, so look for paths in it that changed a moment ago."""
+    given = event.get("tool_input", {})
+    if given.get("file_path"):
+        return [given["file_path"]]
+    command, folder = given.get("command", ""), event.get("cwd") or os.getcwd()
+    folders = [folder] + [os.path.join(folder, os.path.expanduser(d.strip("'\""))) for d in re.findall(r"\bcd\s+('[^']+'|\"[^\"]+\"|[^\s;&|]+)", command)]
+    names = [a or b or c for a, b, c in re.findall(r"'([^'\n]+\.(?:py|js|ipynb))'|\"([^\"\n]+\.(?:py|js|ipynb))\"|([^\s'\"<>=;|&()]+\.(?:py|js|ipynb))\b", command)]
+    own = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    paths = {os.path.realpath(os.path.join(f, os.path.expanduser(n))) for f in folders for n in names[:20]}
+    return sorted(p for p in paths if os.path.isfile(p) and time.time() - os.path.getmtime(p) < 90 and not p.startswith(os.path.realpath(own)))[:4]
+
+
 def cmd_hook(_):
-    """PostToolUse hook: silent unless the file just written has a real problem."""
+    """PostToolUse hook: silent unless a script that was just saved has a real problem."""
     try:
-        event = json.load(sys.stdin)
-        path = event.get("tool_input", {}).get("file_path", "")
-        if not path.endswith((".py", ".js", ".ipynb")) or not os.path.isfile(path) or os.path.getsize(path) > 500_000:
-            return 0
-        code, lang = load_code(path)
-        if not GEO_HINT.search(code):
-            return 0
-        found = [f for f in checker().run(code, lang) if f[1] != "INFO"][:8]
-        if found:
-            text = f"geospatial check of {os.path.basename(path)}:\n" + "\n".join(f"line {n} {lv}: {msg}" for n, lv, msg in found)
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
-    except Exception:  # a broken check must never interrupt someone's edit
+        event, notes = json.load(sys.stdin), []
+        for path in just_written(event):
+            if not path.endswith((".py", ".js", ".ipynb")) or not os.path.isfile(path) or os.path.getsize(path) > 500_000:
+                continue
+            code, lang = load_code(path)
+            if not GEO_HINT.search(code):
+                continue
+            found = [f for f in checker().run(code, lang) if f[1] != "INFO"][:8]
+            if found:
+                notes.append(f"geospatial check of {os.path.basename(path)}:\n" + "\n".join(f"line {n} {lv}: {msg}" for n, lv, msg in found))
+        if notes:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(notes)}}))
+    except Exception:  # a broken check must never interrupt someone's work
         pass
+    return 0
+
+
+# ---------------------------------------------------------------------- recipes
+RECIPES = pathlib.Path(__file__).resolve().parent.parent / "recipes"
+
+
+def cmd_scenes(a):
+    """What images exist, from the open catalogues. Needs the internet, but no account and no extra package."""
+    import eo
+    if a.at and not a.bbox:
+        d = a.km / 222
+        a.bbox = [a.at[0] - d / math.cos(math.radians(a.at[1])), a.at[1] - d, a.at[0] + d / math.cos(math.radians(a.at[1])), a.at[1] + d]
+    if not a.bbox:
+        print("Give the area: --at LON LAT --km 20, or --bbox W S E N.")
+        return 1
+    try:
+        if a.sensor == "s1":
+            found = eo.s1_scenes(a.bbox, a.start, a.end, a.months)
+        else:
+            found = {"s2": eo.s2_scenes, "landsat": eo.landsat_scenes}[a.sensor](a.bbox, a.start, a.end, a.cloud, a.months)
+    except eo.Unavailable as e:
+        print(f"STOPPED: {e}")
+        return 1
+    if not found:
+        print("No image matches. Raise --cloud or widen the dates.")
+        return 1
+    years = {}
+    for g in found:
+        years.setdefault(g["date"][:4], []).append(g)
+    print(f"{len(found)} passes" + ("" if a.sensor == "s1" else f" under {a.cloud:g}% cloud") + ", per year: " + ", ".join(f"{y} {len(v)}" for y, v in years.items()))
+    if a.sensor == "s1":
+        orbits = {}
+        for g in found:
+            orbits.setdefault(g["orbit"], []).append(g)
+        for orbit, v in sorted(orbits.items(), key=lambda t: -max(g["covers"] for g in t[1])):
+            print(f"  orbit {orbit}: {len(v)} passes, covers up to {max(g['covers'] for g in v):.0%} | " + " ".join(g["date"] for g in v[-a.n:]))
+        print("Compare only passes of one orbit.")
+    else:
+        for g in sorted(sorted(found, key=lambda g: g["cloud"] - 60 * g["covers"])[:a.n], key=lambda g: g["key"]):
+            print(f"  {g['key']}: cloud {g['cloud']:.0f}%, covers {g['covers']:.0%} | {' '.join(i['id'] for i in g['items'][:3])}")
+        print("Cloud is for whole scenes, not your area.")
+    return 0
+
+
+def cmd_recipe(a):
+    """List the recipes, or copy one with what it needs, to run on the user's computer or in a notebook service."""
+    import shutil
+    found = {p.stem: p for p in sorted(RECIPES.glob("*.py")) if not p.name.startswith("_")}
+    if a.name not in found:
+        for name, path in found.items():
+            print(f"{name}: {re.search(chr(34) * 3 + '(.*)', path.read_text(encoding='utf-8'))[1]}")
+        return 0 if a.name is None else 1
+    folder = pathlib.Path(a.to or a.name)
+    folder.mkdir(parents=True, exist_ok=True)
+    for path in (found[a.name], RECIPES / "_learn.py", RECIPES / "landcover.py", RECIPES.parent / "scripts" / "eo.py"):
+        if path.stem in (a.name, "eo") or f"import {path.stem}" in found[a.name].read_text(encoding="utf-8"):
+            shutil.copy(path, folder / path.name)
+    shutil.copy(RECIPES.parent / "scripts" / "egm96_1deg.bin", folder)  # sea level table that eo.py reads
+    print(f"{folder}: {', '.join(sorted(p.name for p in folder.glob('*.py')))}\nrun: pip install numpy scipy rasterio matplotlib scikit-learn pyarrow && python3 {found[a.name].name} --help")
     return 0
 
 
@@ -550,7 +677,7 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("data")
     s.add_argument("query", nargs="+")
-    s.add_argument("--source", choices=["gee", "aws", "portal"])
+    s.add_argument("--source", choices=["open", "gee"])
     s.add_argument("--at")
     s.add_argument("--max-gsd", type=float)
     s.add_argument("--year", type=int)
@@ -561,15 +688,29 @@ def main(argv=None):
     s.add_argument("--live", action="store_true")
     sub.add_parser("fn").add_argument("name")
     sub.add_parser("crs").add_argument("where", nargs="+")
+    sub.add_parser("review").add_argument("file")
     sub.add_parser("check").add_argument("files", nargs="+")
     sub.add_parser("inspect").add_argument("file")
     sub.add_parser("env")
     sub.add_parser("hook")
+    s = sub.add_parser("scenes")
+    s.add_argument("sensor", choices=["landsat", "s2", "s1"])
+    s.add_argument("--bbox", nargs=4, type=float)
+    s.add_argument("--at", nargs=2, type=float)
+    s.add_argument("--km", type=float, default=20)
+    s.add_argument("--from", dest="start", required=True)
+    s.add_argument("--to", dest="end", required=True)
+    s.add_argument("--months")
+    s.add_argument("--cloud", type=float, default=30)
+    s.add_argument("-n", type=int, default=8)
+    s = sub.add_parser("recipe")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--to")
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["crs"]:  # keep argparse from reading negative coordinates as options
         a = argparse.Namespace(cmd="crs", where=argv[1:]) if argv[1:] else p.parse_args(argv)
     else:
-        if "--at" in argv[:-1]:
+        if argv[:1] == ["data"] and "--at" in argv[:-1]:
             i = argv.index("--at")
             argv[i:i + 2] = ["--at=" + argv[i + 1]]
         a = p.parse_args(argv)

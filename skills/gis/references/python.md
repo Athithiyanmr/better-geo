@@ -28,7 +28,8 @@ Install the whole stack from one channel, conda-forge or pip wheels. Mixing them
 - After any join, compare row counts: points on a shared edge match twice.
 - Slope and distance need a projected CRS with vertical and horizontal units the same.
 
-## Sentinel-2 from STAC, no Earth Engine account
+## Open data without an account
+Recipes and `scripts/eo.py` already do all of this. In your own code:
 ```python
 import pystac_client, odc.stac
 items = pystac_client.Client.open('https://earth-search.aws.element84.com/v1').search(
@@ -37,6 +38,15 @@ items = pystac_client.Client.open('https://earth-search.aws.element84.com/v1').s
 ds = odc.stac.load(items, bands=['red', 'nir', 'scl'], bbox=BBOX, crs=UTM, resolution=10,
                    groupby='solar_day', chunks={'x': 2048, 'y': 2048})
 clear = ds.scl.isin([4, 5, 6, 7])                 # vegetation, bare, water, unclassified
-band = items[0].assets['red'].extra_fields['raster:bands'][0]   # scale and offset differ by item
+red = ds.red.where(clear & (ds.red > 0)) * 0.0001 - 0.1
 ```
-Apply that scale and offset. After processing baseline 04.00 the -0.1 offset is already applied to some items and not to others.
+**Sentinel-2 offset: it depends on the source.** Getting it wrong shifts every index without an error.
+
+| Source and collection | Reflectance |
+|---|---|
+| Earth Search `sentinel-2-c1-l2a` | DN * 0.0001 - 0.1, every date. Has gaps (much of 2018, 2019 and 2022) |
+| Earth Search `sentinel-2-l2a` | complete since 2017. DN * 0.0001, and subtract 0.1 only if `earthsearch:boa_offset_applied` is false and the baseline is 04.00 or later. Its `raster:bands` lists -0.1 on every item: do not trust it |
+| Planetary Computer, Copernicus Data Space | DN * 0.0001, minus 0.1 from processing baseline 04.00 (25 January 2022) |
+| Earth Engine `S2_SR_HARMONIZED` | DN * 0.0001 |
+
+Landsat 8 and 9: Planetary Computer `landsat-c2-l2`, URLs signed with `planetary_computer.sign_inplace`; SR = DN * 0.0000275 - 0.2, ST in kelvin = DN * 0.00341802 + 149, clear where `qa_pixel & 0b11111 == 0`. Sentinel-1: `sentinel-1-grd` there is open, `sentinel-1-rtc` needs an account. On Earth Search, Landsat and Sentinel-1 are requester-pays.

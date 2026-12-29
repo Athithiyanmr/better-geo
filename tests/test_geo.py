@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "skills" / "gis" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent / "recipes")]
 import geo  # noqa: E402
 
 CHECK = geo.checker()
@@ -30,12 +31,24 @@ def problems(code, lang="py"):
 class Search(unittest.TestCase):
     def test_best_answer_comes_first(self):
         for query, want in {
-            "sentinel-2 surface reflectance": "COPERNICUS/S2_SR_HARMONIZED", "daily rainfall": "UCSB-CHG/CHIRPS/DAILY",
-            "land cover 10m": "ESA/WorldCover/v200", "sentinel-1": "COPERNICUS/S1_GRD", "population": "WorldPop/GP/100m/R2025A/v1/pop",
+            "sentinel-2 surface reflectance": "COPERNICUS/S2_SR_HARMONIZED", "daily rainfall": "UCSB-CHC/CHIRPS/V3/DAILY_RNL",
+            "sentinel-1": "COPERNICUS/S1_GRD", "population": "WorldPop/GP/100m/R2025A/v1/pop",
             "surface water": "JRC/GSW1_4/GlobalSurfaceWater", "liss-4": "portal:bhoonidhi", "burned area": "MODIS/061/MCD64A1",
         }.items():
             with self.subTest(query):
+                self.assertEqual(geo.search(query, "gee" if ":" not in want else None)[0]["id"], want)
+
+    def test_open_sources_come_first(self):
+        for query, want in {
+            "sentinel-2": "es:sentinel-2-l2a", "landsat surface temperature": "pc:landsat-c2-l2", "sentinel-1 flood": "pc:sentinel-1-grd", "land cover": "open:worldcover",
+            "daily rainfall": "open:chirps3", "dem 30m": "es:cop-dem-glo-30", "embeddings": "open:alphaearth", "population": "open:worldpop", "forest loss": "open:forest-change",
+        }.items():
+            with self.subTest(query):
                 self.assertEqual(geo.search(query)[0]["id"], want)
+        self.assertIn("ESA/WorldCover/v200", [d["id"] for d in geo.search("land cover 10m", "gee", n=2)])
+        self.assertTrue(all(":" in d["id"] for d in geo.search("temperature", "open", n=20)))
+        self.assertIn("Earth Engine account needed", run("data", "nighttime", "lights")[1])
+        self.assertIn("boa_offset_applied", run("dataset", "es:sentinel-2-l2a")[1])
 
     def test_never_leads_with_a_deprecated_dataset(self):
         for query in ("dem 30m", "forest loss", "sentinel-2", "no2", "land surface temperature"):
@@ -83,6 +96,19 @@ class Check(unittest.TestCase):
             "import geopandas as gpd\ng['a'] = g.area": "unit is degrees",
             "Transformer.from_crs(4326, 32643)": "always_xy",
             "import rasterio\nn = (nir - red) / (nir + red)": "wrap around",
+            "import rasterio\nn = (nir - red) / (nir + red)\nrasterio.open('o.tif', 'w', crs=c, transform=t, dtype='float32')": "wrap around",
+            "import rasterio\nrasterio.open('o.tif', 'w', driver='GTiff', width=5)": "written without crs and transform",
+            "import geopandas as gpd\ng.to_crs(32644)\nprint(g)": "thrown away",
+            "import geopandas as gpd\ngpd.points_from_xy(d.lat, d.lon)": "longitude comes first",
+            "ee.Geometry.Point([lat, lon])": "longitude comes first",
+            "import geopandas as gpd, rasterio\ng = gpd.read_file('a')\nrasterio.mask.mask(src, g.geometry)": "CRS is never compared",
+            "ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterDate('2020-01-01', '2021-01-01').median()": "No cloud mask",
+            "ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterDate('2015-01-01', '2016-01-01')": "will be empty",
+            "A = '2014-01-01'\nee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterDate(A, '2020-01-01')": "first part of the period",
+            "c = 'https://earth-search.aws.element84.com/v1'\nx = odc.stac.load(search(['sentinel-2-l2a']))\nr = x.red * 0.0001 - 0.1\nx.scl": "boa_offset_applied",
+            "c = 'https://earth-search.aws.element84.com/v1'\nx = odc.stac.load(search(['sentinel-2-c1-l2a']))\nr = x.red * 0.0001\nx.scl": "needs its offset",
+            "c = 'https://planetarycomputer.microsoft.com/api/stac/v1'\nx = odc.stac.load(search(['landsat-c2-l2']))\nx.qa_pixel": "signed links",
+            "x = odc.stac.load(s(['sentinel-2-c1-l2a']), crs='EPSG:3857')\nr = x.red * 0.0001 - 0.1\nx.scl\narea = n.sum() * 100": "pixels are not their stated size",
         }
         for code, want in cases.items():
             with self.subTest(code):
@@ -98,6 +124,19 @@ class Check(unittest.TestCase):
         )
         self.assertEqual(problems(good), "")
         self.assertEqual(problems("var f = ee.Filter.and(a, b);", "js"), "")
+
+        for fine in (
+            "import geopandas as gpd\nx = (\n    g\n    .to_crs(32644)\n)\ny = f(\n    g.to_crs(4326)\n)", "import geopandas as gpd\ng = g.to_crs(32644)\ng.to_crs(4326, inplace=True)",
+            "ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').first()", "import geopandas as gpd\ngpd.points_from_xy(d.lon, d.lat)",
+        ):
+            self.assertEqual(problems(fine), "", fine)
+
+    def test_a_bare_request_gets_specifics(self):
+        script = "var s = ee.ImageCollection('COPERNICUS/S2_SR').filterDate('2020-01-01','2020-12-31').median();\nvar v = s.normalizedDifference(['B8','B4']).gt(0.4);\nExport.image.toDrive({image: v});\n"
+        out = subprocess.run([sys.executable, str(SCRIPTS / "geo.py"), "review", "-"], input=script, capture_output=True, text=True).stdout
+        for want in ("Earth Engine JavaScript", "S2_SR_HARMONIZED", "No cloud mask", "without scale", "31 December", "fixed threshold"):
+            self.assertIn(want, out)
+        self.assertIn("no geospatial library", subprocess.run([sys.executable, str(SCRIPTS / "geo.py"), "review", "-"], input="print(1)", capture_output=True, text=True).stdout)
 
     def test_the_guides_follow_their_own_rules(self):
         import re
@@ -120,6 +159,66 @@ class Hook(unittest.TestCase):
         for name, text in (("a.py", "print('hello')"), ("a.txt", "ee.Reducer.average()"), ("a.ipynb", "not json ee.x")):
             r = self.hook(name, text)
             self.assertEqual((r.returncode, r.stdout), (0, ""), name)
+
+
+    def test_scripts_saved_through_the_shell(self):
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "my work").mkdir()
+            path = pathlib.Path(d) / "my work" / "a.py"
+            path.write_text("import ee\nee.Reducer.average()\n")
+            for command in ("cat > 'my work/a.py' <<'E'\nx\nE", f"cd '{d}/my work' && python3 a.py", f'python3 "{path}"'):
+                event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": d})
+                r = subprocess.run([sys.executable, str(SCRIPTS / "geo.py"), "hook"], input=event, capture_output=True, text=True)
+                self.assertIn("does not exist", r.stdout, command)
+            os.utime(path, (1, 1))  # an old file was not saved by this command
+            r = subprocess.run([sys.executable, str(SCRIPTS / "geo.py"), "hook"], input=event, capture_output=True, text=True)
+            self.assertEqual(r.stdout, "")
+
+
+class Recipes(unittest.TestCase):
+    def test_sentinel_2_offset_depends_on_the_source(self):
+        import eo
+        item = lambda collection, **p: {"collection": collection, "properties": {k.replace("__", ":"): v for k, v in p.items()}}
+        self.assertEqual(eo.s2_offset(item("sentinel-2-c1-l2a", s2__processing_baseline="05.00")), -0.1)
+        self.assertEqual(eo.s2_offset(item("sentinel-2-l2a", s2__processing_baseline="05.10", earthsearch__boa_offset_applied=True)), 0)
+        self.assertEqual(eo.s2_offset(item("sentinel-2-l2a", s2__processing_baseline="04.00", earthsearch__boa_offset_applied=False)), -0.1)
+        self.assertEqual(eo.s2_offset(item("sentinel-2-l2a", s2__processing_baseline="02.14")), 0)
+
+    def test_months_and_tile_names(self):
+        import eo
+        self.assertEqual(eo.months("11-2"), {11, 12, 1, 2})
+        self.assertEqual(eo.tiles([76.1, 9.2, 76.9, 9.8], 3), [(75, 9)])
+        self.assertEqual(eo.tiles([-0.5, -0.5, 0.5, 0.5], 1), [(-1, -1), (0, -1), (-1, 0), (0, 0)])
+        self.assertEqual(eo.corner(-61, -4), ("S04", "W061"))
+
+    def test_accuracy_matches_the_published_example(self):
+        """Olofsson et al. 2014, section 5: deforestation covers 21,158 ± 6,158 ha."""
+        import accuracy
+        r = accuracy.estimate([[66, 0, 5, 4], [0, 55, 8, 12], [1, 0, 153, 11], [2, 1, 9, 313]], [200000, 150000, 3200000, 6450000])
+        self.assertEqual([round(900000 * v) for v in r["classes"][0]["area_share"]], [21158, 6158])
+        self.assertAlmostEqual(r["overall"][0], 0.947, 3)
+        self.assertEqual([round(c["producer"][0], 2) for c in r["classes"]], [0.75, 0.85, 0.93, 0.96])
+
+    def test_a_recipe_can_be_taken_away(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run("recipe", "geoai", "--to", d)[0], 0)
+            self.assertEqual({p.name for p in pathlib.Path(d).glob("*.py")}, {"geoai.py", "_learn.py", "eo.py"})
+            self.assertTrue((pathlib.Path(d) / "egm96_1deg.bin").exists())
+        self.assertIn("urban_heat", run("recipe")[1])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "needs numpy")
+    def test_season_counter(self):
+        import crops
+        import numpy as np
+        one, two = [.2, .2, .3, .5, .7, .6, .3, .2, .2, .2, .2, .2], [.2, .4, .7, .4, .2, .2, .4, .7, .5, .2, .2, .2]
+        flat, late = [.5] * 12, [.2] * 9 + [.3, .5, .7]
+        self.assertEqual(crops.seasons(np.array([one, two, flat, late]).T[:, :, None], .2)[:, 0].tolist(), [1, 2, 0, 1])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy") and importlib.util.find_spec("scipy"), "needs scipy")
+    def test_geoid(self):
+        import eo
+        self.assertLess(abs(float(eo.geoid([76.4], [9.55])[0]) + 95.3), 2)  # EGM96, off Kerala
+        self.assertLess(abs(float(eo.geoid([12.3], [45.4])[0]) - 43.7), 2)  # Venice
 
 
 class Inspect(unittest.TestCase):

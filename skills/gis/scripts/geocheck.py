@@ -6,7 +6,7 @@ import difflib
 import json
 import re
 
-GEO_HINT = re.compile(r"\bee\.|geopandas|rasterio|shapely|pyproj|xarray|osgeo|rioxarray|sentinelsat|scihub|geemap")
+GEO_HINT = re.compile(r"\bee\.|geopandas|rasterio|shapely|pyproj|xarray|osgeo|rioxarray|sentinelsat|scihub|geemap|pystac|odc\.stac|stackstac")
 STRING = r"""(?:'([^'\n]+)'|"([^"\n]+)")"""
 
 
@@ -49,6 +49,10 @@ def call_args(code, open_paren):
     return code[open_paren + 1:], len(code)
 
 
+def strip_strings(code):
+    return re.sub(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"", "''", code)
+
+
 def split_args(text):
     out, depth, start, quote = [], 0, 0, None
     for i, ch in enumerate(text):
@@ -74,10 +78,48 @@ KEEPS_BANDS = {"filter", "filterDate", "filterBounds", "filterMetadata", "sort",
                "min", "max", "mosaic", "sum", "mode", "clip", "distinct"}
 
 
+# What a script is for, judged from its own words
+TASKS = {
+    "classification": r"classif(?:y|ier)|RandomForest|smile(?:RandomForest|Cart|GradientTreeBoost)|XGB|svm|KMeans|wekaKMeans",
+    "change detection": r"\bchange_?(?:map|detect)|\bbefore\b|\bafter\b|dNBR|\bpre_|\bpost_",
+    "trend or time series": r"trend|sen'?s|linearFit|kendall|polyfit|linregress|time.?series|landtrendr|ccdc",
+    "area figures": r"pixelArea|\.area\b|hectare|sq_?km|km2|\bacres?\b",
+    "flood or water": r"flood|ndwi|mndwi|inundat",
+    "surface temperature": r"\bLST\b|ST_B(?:10|6)|lwir|surface.?temperature|heat.?island",
+    "terrain": r"slope|aspect|hillshade|twi\b|flow.?acc",
+    "zonal statistics": r"zonal|reduceRegions|exactextract",
+    "deep learning": r"\btorch\b|tensorflow|keras|terratorch|unet",
+}
+# Points only a reader can settle: shown when the script does the thing (first pattern) and shows no sign of the safeguard (second)
+LOOK = [
+    (r"classif(?:y|ier)|RandomForest|XGB|smile\w+", r"errorMatrix|confusion|accuracy|f1_score|kappa|classification_report|cohen", "No accuracy is measured. Hold out whole blocks or polygons and report per-class user's and producer's accuracy."),
+    (r"classif(?:y|ier)|RandomForest|XGB|smile\w+", r"$^", "Do the training labels come from the same year and season as the imagery, and are rare classes sampled enough?"),
+    (r"classif\w+[\s\S]*(?:pixelArea|\.area\b|hectare|km2)|(?:pixelArea|hectare|km2)[\s\S]*classif", r"olofsson|error.?adjusted|confidence", "Area comes from counting classified pixels, which carries the map's errors. Give an error-adjusted area with a 95% interval (recipes/accuracy.py)."),
+    (r"(?i)\bbefore\b[\s\S]*\bafter\b|\bpre_[\s\S]*\bpost_|dNBR|\bchange_?(?:map|detect)", r"calendarRange|\.month|season", "Change between dates: are both sides the same season, sensor, orbit and compositing method?"),
+    (r"(?i)linearFit|linregress|polyfit|trend", r"(?i)kendall|sens?_?slope|theil", "A least-squares trend is sensitive to outliers and autocorrelation: use Sen's slope with Mann-Kendall, on one value per season."),
+    (r"\b(?:ndvi|ndwi|mndwi|nbr|ndbi)\w*\s*(?:\.(?:gt|gte|lt|lte)\(|[<>]=?)\s*-?[\d.]+|\.(?:gt|gte|lt|lte)\(\s*-?0?\.\d+|(?i:ndvi|ndwi|nbr|ndbi)[^\n=]*\)\s*[<>]=?\s*-?0?\.\d+", r"(?i)otsu|percentile", "A fixed threshold decides the result. Is it derived here (Otsu) or from a study of a similar place? Report how the figure moves with threshold ±0.05."),
+    (r"(?i)LANDSAT/L[ET]0[57][\s\S]*LANDSAT/LC0|LANDSAT/LC0[\s\S]*LANDSAT/L[ET]0", r"(?i)harmoni|roy|0\.0003|etmToOli", "Landsat 5/7 and 8/9 are mixed: rename bands to common names and harmonise the reflectance before a trend."),
+    (r"\bST_B(?:10|6)\b|lwir", r"273\.15", "Landsat surface temperature is in kelvin: subtract 273.15 before labelling it Celsius. It is skin temperature at about 10:30, not air temperature."),
+    (r"COPERNICUS/S1_GRD|sentinel-1", r"focal|speckle|\blee\b|refined|boxcar|uniform_filter|smooth", "No speckle reduction is visible: smooth or average before thresholding radar."),
+    (r"(?i)flood", r"(?i)slope|surface.?water|occurrence|permanent", "Flood map: remove permanent water, slopes over 5 degrees and tiny patches."),
+    (r"\breproject\w*\(|\bResampling\b|\.resample\(", r"(?i)nearest|\bmode\b", "Is any resampled layer a class map? Classes need nearest or mode, never bilinear."),
+    (r"(?i)hillshade|slope|np\.gradient", r"to_crs|reproject|setDefaultProjection|ee\.Terrain|crs", "Slope needs a projected grid with height and pixel size in the same unit."),
+    (r"torch|keras|tensorflow", r"(?i)\bstd\b|normali[sz]e", "Inputs are not normalised with the statistics the model was trained on."),
+]
+
+
 class Checker:
-    def __init__(self, datasets, client):
-        self.datasets, self.client = datasets, client
+    def __init__(self, datasets, client, built="9999"):
+        self.datasets, self.client, self.built = datasets, client, built
         self.found = []
+
+    def review(self, code, lang):
+        """Findings, plus what the script is and the points a reader has to settle."""
+        found = self.run(code, lang)
+        plain = self.code
+        tasks = [t for t, pattern in TASKS.items() if re.search(pattern, plain, re.I)]
+        looks = [text for has, lacks, text in LOOK if re.search(has, plain) and not re.search(lacks, plain)]
+        return {"findings": found, "tasks": tasks, "data": self.used, "look": looks}
 
     def add(self, level, pos, message):
         item = (self.code.count("\n", 0, pos) + 1, level, message)
@@ -89,12 +131,14 @@ class Checker:
             self.add(level, m.start(), message)
 
     def run(self, code, lang):
-        self.found, self.lang = [], lang
+        self.found, self.lang, self.used = [], lang, []
         self.code = strip_comments(code, lang)
+        self.constants = {m[1]: m[2] or m[3] for m in re.finditer(r"(?:^|[\s;])(\w+)\s*=\s*" + STRING, self.code)}
         if re.search(r"\bee\.[A-Z]|\bExport\.", self.code):
             self.earth_engine()
         if lang == "py":
             self.python()
+            self.open_data()
         order = {"ERROR": 0, "WARN": 1, "INFO": 2}
         return sorted(self.found, key=lambda f: (order[f[1]], f[0]))
 
@@ -114,8 +158,12 @@ class Checker:
                     self.add("WARN", m.start(), f"{name}() without scale: a composite's default projection is 1 degree, so the result can be silently wrong. Pass scale= the dataset's pixel size.")
         for m in re.finditer(r"Export\.image\.\w+\s*\(", code):
             args, _ = call_args(code, m.end() - 1)
-            if not re.search(r"\b(scale|crsTransform|crs_transform)\b|\*\*", args) and (":" in args or "=" in args):
+            if "**" in args or not (":" in args or "=" in args):
+                continue
+            if not re.search(r"\b(scale|crsTransform|crs_transform)\b", args):
                 self.add("WARN", m.start(), "Export.image without scale: the default is 1000 m per pixel.")
+            if not re.search(r"\bregion\b", args):
+                self.add("WARN", m.start(), "Export.image without region: it takes the map window, or the whole image. Pass region=.")
 
         landsat = any(re.match(r"LANDSAT/L\w+/C02/T\d_L2", d) for d in used)
         s2 = any(d.startswith("COPERNICUS/S2") and "CLOUD" not in d for d in used)
@@ -124,6 +172,10 @@ class Checker:
         evi = re.search(r"\b7\.5\s*\*|\*\s*7\.5\b", code)
         if evi and (s2 or landsat) and not re.search(r"10000|1e4|0\.0001|0\.0000275|2\.75e-0?5|scale_and_offset", code):
             self.add("WARN", evi.start(), "EVI needs reflectance in 0-1. Divide Sentinel-2 by 10000, or apply the Landsat scale and offset, first.")
+        optical = re.search(r"LANDSAT/L\w+/C02/T\d(?:_L2|_TOA)?['\"]|COPERNICUS/S2(?:_SR)?(?:_HARMONIZED)?['\"]", code)
+        measured = re.search(r"\.(?:median|mean|reduce|reduceRegions?|classify|train|sample|sampleRegions|mosaic|qualityMosaic|linearFit)\s*\(|Export\.(?:image|table)", code)
+        if optical and measured and not re.search(r"QA60|SCL|cs_cdf|['\"]cs['\"]|CLOUD_SCORE|CLOUD_PROB|mask_?s2|mask_?l\w*8|cloud_?mask|mask_?cloud|cloud_?free|remove_?cloud|QA_PIXEL|MSK_CLDPRB|probability|simpleComposite|simpleCloudScore|\w*cld\w*|prep\w*\)", code, re.I):
+            self.add("WARN", optical.start(), "No cloud mask: filtering on scene cloud percentage still leaves clouds and shadows in the pixels. Sentinel-2: link GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED and keep cs_cdf >= 0.6. Landsat: QA_PIXEL bitwiseAnd(31).eq(0).")
         s1 = re.search(r"COPERNICUS/S1_GRD", code)
         if s1:
             missing = [w for w in ("instrumentMode", "transmitterReceiverPolarisation", "orbitProperties_pass") if w not in code]
@@ -132,6 +184,12 @@ class Checker:
         qa60 = re.search(r"\bQA60\b", code)
         if qa60:
             self.add("INFO", qa60.start(), "QA60 is masked out from 2022-01-25 to 2024-02-28. Prefer GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED (cs_cdf >= 0.6 is a usual start).")
+        self.each(r"\bbestEffort\s*[=:]\s*[Tt]rue", "INFO", "bestEffort silently uses coarser pixels on a large area: set maxPixels=1e10 (and tileScale) for a figure you report.")
+        self.each(r"\.map\(\s*(?:function\s*\(\w*\)\s*\{\s*return\s+|lambda\s+\w+\s*:\s*)\w+\.clip\(", "INFO", "clip() inside map() costs time for nothing: pass the region to the reducer or export, or clip the final image once.")
+        for m in re.finditer(r"\.filterDate\s*\(", code):
+            dates = self.dates(m)
+            if len(dates) == 2 and dates[1].endswith("-12-31"):
+                self.add("INFO", m.start(), f"filterDate leaves out its end date, so 31 December is missing: end at '{int(dates[1][:4]) + 1}-01-01'.")
         if re.search(r"randomColumn\s*\(", code) and re.search(r"errorMatrix|confusionMatrix", code):
             self.add("INFO", re.search(r"randomColumn", code).start(), "A random split puts neighbouring pixels in both train and test, which inflates accuracy. Split by polygon or spatial block.")
         if self.lang == "py":
@@ -157,6 +215,8 @@ class Checker:
             return
         used.add(base)
         row = data[base]
+        if base not in self.used:
+            self.used.append(base)
         if row.get("st") == "deprecated":
             nxt = row.get("next") or (base + "_HARMONIZED" if base + "_HARMONIZED" in data else None)
             self.add("WARN", m.start(), f"'{base}' is deprecated" + (f": use {nxt}" if nxt else f" (data ends {row.get('to', '?')})"))
@@ -167,6 +227,8 @@ class Checker:
             if not step:
                 return
             args, i = call_args(self.code, step.end() - 1)
+            if step[1] == "filterDate":
+                self.coverage(step.start() + step[0].index("."), base, row, self.dates(step))
             if step[1] == "select":
                 first = (split_args(args) or [""])[0]
                 picked = split_args(args) if not first.startswith("[") else [first]
@@ -177,6 +239,22 @@ class Checker:
                 return
             if step[1] not in KEEPS_BANDS:
                 return
+
+    def dates(self, m):
+        """The dates in filterDate(...), when they are written out or held in a constant."""
+        parts = [a.split("=")[-1].strip() for a in split_args(call_args(self.code, m.end() - 1)[0])]
+        parts = [p.strip("'\"") if p[:1] in "'\"" else self.constants.get(p, "") for p in parts]
+        return [p for p in parts if re.match(r"\d{4}-\d\d-\d\d", p)]
+
+    def coverage(self, pos, base, row, dates):
+        if len(dates) != 2 or not row.get("from"):
+            return
+        first, last = row["from"][:10], (row.get("to") or "9999")[:10]
+        ended = last[:7] < f"{int(self.built[:4]) - 1}{self.built[4:7]}"  # a series still being updated has a recent end in the snapshot
+        if dates[1] <= first or (ended and dates[0] > last):
+            self.add("ERROR", pos, f"{base} has nothing in {dates[0]} to {dates[1]}: it covers {first} to {last}. The collection will be empty.")
+        elif dates[0] < first:
+            self.add("WARN", pos, f"{base} starts on {first}, later than the start date {dates[0]}: the first part of the period is empty.")
 
     def static_name(self, m):
         known = self.client.get(m[1])
@@ -222,10 +300,38 @@ class Checker:
         self.each(r"\b(?:xr|xarray)\.open_rasterio\b", "ERROR", "xarray.open_rasterio was removed: use rioxarray.open_rasterio.")
         self.each(r"scihub\.copernicus\.eu|\bsentinelsat\b", "ERROR", "Copernicus SciHub is closed: use the Copernicus Data Space STAC API, https://stac.dataspace.copernicus.eu/v1/.")
         self.each(r"catalogue\.dataspace\.copernicus\.eu/stac", "WARN", "This STAC endpoint is deprecated: use https://stac.dataspace.copernicus.eu/v1/.")
+        for m in re.finditer(r"^[ \t]*(?!return\b|yield\b)[\w.\[\]'\"]+\.(to_crs|set_crs|make_valid|reproject|reproject_match)\(", code, re.M):
+            args, end = call_args(code, m.end() - 1)
+            before = strip_strings(code[:m.start()])
+            closed = all(before.count(a) <= before.count(b) for a, b in ("()", "[]", "{}"))
+            if closed and "inplace" not in args and re.match(r"[ \t]*(\n|;|$)", code[end:]) and not re.search(r"[=\\]\s*$", code[:m.start()]) and "ee." not in m[0]:
+                self.add("WARN", m.start() + len(m[0]) - len(m[0].lstrip()), f"{m[1]}() returns a new object and the result is thrown away here: assign it back.")
+        self.each(r"points_from_xy\(\s*[^,()]*\blat\w*[^,()]*,\s*[^,()]*\b(?:lon|lng)|\bPoint\(\s*\[?\s*[^,()]*\blat\w*[^,()]*,\s*[^,()]*\b(?:lon|lng)", "ERROR", "Coordinates are given as (lat, lon): the order here is x, y, so longitude comes first.", re.I)
         raster = imports("rasterio") or imports("rioxarray") or imports("osgeo")
+        vector = gpd and re.search(r"read_file|read_parquet", code)
+        meet = re.search(r"\b(?:rasterio\.)?mask\.mask\(|\.rio\.clip\(|(?<!geemap\.)\bzonal_stats\(|\bexact_extract\(|\brasterize\(", code)
+        if vector and meet and not re.search(r"to_crs|\.crs\b", code):
+            self.add("WARN", meet.start(), "A raster and a vector are combined but their CRS is never compared. If they differ the result is empty or misplaced: gdf = gdf.to_crs(src.crs) first.")
+        for m in re.finditer(r"\brasterize\s*\(", code):
+            args = call_args(code, m.end() - 1)[0]
+            if raster and args and "transform" not in args and "**" not in args and len(split_args(args)) < 5:
+                self.add("WARN", m.start(), "rasterize() without transform=: shapes are read as pixel positions, so the result is empty or wrong.")
+        if imports("rasterio"):
+            for m in re.finditer(r"\brasterio\.open\s*\(", code):
+                args = call_args(code, m.end() - 1)[0]
+                if re.search(r"^[^,]+,\s*(?:mode\s*=\s*)?['\"]w['\"]", args) and "**" not in args:
+                    gone = [k for k in ("crs", "transform") if not re.search(rf"\b{k}\s*=", args)]
+                    if gone:
+                        self.add("WARN", m.start(), f"The output is written without {' and '.join(gone)}, so it has no place on the map.")
+        if gpd:
+            self.each(r"\.iterrows\(\)", "INFO", "Looping over rows is slow: use a vectorised method, or sjoin / sjoin_nearest, which have a spatial index.")
+        seeded = re.search(r"random_state|\bseed\b|manual_seed|default_rng\(\s*\d", code)
+        draw = re.search(r"train_test_split\(|RandomForest\w*\(|np\.random\.|KFold\(", code)
+        if (gpd or raster) and draw and not seeded:
+            self.add("INFO", draw.start(), "Random steps have no seed, so the result changes at each run: set random_state.")
         if raster:
             for m in re.finditer(r"\(\s*(\w+)\s*-\s*(\w+)\s*\)\s*/\s*\(\s*\1\s*\+\s*\2\b", code):
-                if not re.search(r"astype|float|masked\s*=\s*True|np\.divide", code):
+                if not re.search(r"astype|float|masked\s*=\s*True|np\.divide", re.sub(r"(?<!as)\bdtype\s*=\s*(?:['\"]\w+['\"]|(?:np\.|rasterio\.)?float\d*)", "", code)):
                     self.add("WARN", m.start(), "Index computed on integer arrays: unsigned values wrap around when the difference is negative. Cast with .astype('float32') first.")
         if imports("rasterio"):
             read = re.search(r"\.read\(", code)
@@ -233,3 +339,32 @@ class Checker:
                 self.add("WARN", read.start(), "Statistics on read() output with no nodata handling: use src.read(masked=True).")
         if (gpd or raster) and re.search(r"train_test_split|\bKFold\(", code) and not re.search(r"GroupKFold|GroupShuffleSplit|groups\s*=", code):
             self.add("INFO", re.search(r"train_test_split|\bKFold\(", code).start(), "A random split on spatial samples inflates accuracy. Use GroupKFold on spatial blocks and report both scores.")
+
+    # Data read from open catalogues (STAC)
+    def open_data(self):
+        code = self.code
+        earth_search, planetary = "earth-search.aws.element84.com" in code, "planetarycomputer.microsoft.com" in code
+        s2 = re.search(r"['\"]sentinel-2-(c1-)?l2a['\"]", code)
+        landsat = re.search(r"['\"]landsat-c2-l2['\"]", code)
+        reads = re.search(r"odc\.stac|stackstac|rasterio|rioxarray|open_rasterio|\.load\(", code)
+        if not (s2 or landsat or planetary) or not reads:
+            return
+        if s2:
+            offset = re.search(r"-\s*0?\.1\b|-\s*1000\b|offset|BOA_ADD|harmoni[sz]e", code, re.I)
+            if s2[1] and not offset:
+                self.add("WARN", s2.start(), "sentinel-2-c1-l2a needs its offset at every date: reflectance = DN * 0.0001 - 0.1. Without it NDVI and other ratios come out too low.")
+            elif not s2[1] and earth_search and offset and "boa_offset_applied" not in code:
+                self.add("WARN", s2.start(), "Earth Search 'sentinel-2-l2a' lists offset -0.1 on every item, but most pixels already include it. Subtract 0.1 only where item.properties['earthsearch:boa_offset_applied'] is false, or use 'sentinel-2-c1-l2a', where it always applies.")
+            elif not s2[1] and not earth_search and not offset:
+                self.add("WARN", s2.start(), "Sentinel-2 from processing baseline 04.00 (25 January 2022) carries an offset: reflectance = DN * 0.0001 - 0.1. Without it, dates before and after cannot be compared and ratios are wrong.")
+        if landsat and not re.search(r"0?\.0000275|2\.75e-0?5|0?\.00341802|raster:bands|\bscale\b.*\boffset\b", code, re.S):
+            self.add("WARN", landsat.start(), "Landsat Collection 2 Level 2 needs scale and offset: SR = DN * 0.0000275 - 0.2, ST in kelvin = DN * 0.00341802 + 149. Ratios are wrong without them.")
+        if (s2 or landsat) and not re.search(r"\bscl\b|qa_pixel|fmask|cloud_?mask|mask_?cloud|s2cloudless|cloudless|omnicloud", code, re.I):
+            self.add("WARN", (s2 or landsat).start(), "No cloud mask: a low eo:cloud_cover still leaves clouds and shadows. Keep scl in (4, 5, 6, 7) for Sentinel-2, or qa_pixel & 31 == 0 for Landsat.")
+        web = re.search(r"crs\s*=\s*['\"]?(?:EPSG:)?3857", code, re.I)
+        if web and re.search(r"\barea|hectare|_ha\b|km2|sq_?km|/\s*(?:1e4|10000|1e6)\b", code, re.I):
+            self.add("WARN", web.start(), "Area is measured on an EPSG:3857 grid, whose pixels are not their stated size: areas come out 1/cos(latitude)^2 too large. Load in the local UTM zone.")
+        if planetary and not re.search(r"planetary_computer|/sas/v1/|sign_inplace", code):
+            self.add("WARN", code.index("planetarycomputer.microsoft.com"), "Planetary Computer files need signed links, free and without an account: Client.open(url, modifier=planetary_computer.sign_inplace).")
+        if earth_search:
+            self.each(r"['\"](?:landsat-c2-l2|sentinel-1-grd)['\"]", "WARN", "Reading this collection through Earth Search is billed to your AWS account (requester pays). The same data is free from Planetary Computer.")

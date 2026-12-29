@@ -20,14 +20,23 @@ scores = cross_val_score(model, X, y, groups=groups, cv=GroupKFold(5), scoring='
 ## Pretrained options (open the model card before use: input order and licence matter)
 | Option | Inputs | Licence |
 |---|---|---|
-| AlphaEarth embeddings, `GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL` | none: 64 bands a year at 10 m, from 2017 | CC-BY 4.0, attribution text required |
+| AlphaEarth embeddings, open copy (`recipes/geoai.py`, no account) or Earth Engine | none: 64 bands a year at 10 m, 2017-2025 | CC-BY 4.0, attribution text required |
 | Prithvi-EO-2.0 (IBM, NASA) | HLS 30 m: blue, green, red, narrow NIR, SWIR1, SWIR2; one or more dates | Apache-2.0 |
 | TerraMind 1.0 (IBM, ESA) | Sentinel-2 L1C or L2A, Sentinel-1 GRD or RTC, DEM, RGB | Apache-2.0 |
 | OlmoEarth v1.1 (Ai2) | Sentinel-1, Sentinel-2, Landsat, time series | OlmoEarth Artifact License: read the terms |
 
 TerraTorch fine-tunes Prithvi and TerraMind from a config file. TorchGeo supplies datasets, samplers and sensor weights.
 
-**Few labels?** Try embeddings first: sample the 64 bands at your points and fit a small classifier or k-nearest neighbours, with no GPU. Use all 64 bands together. Vectors have length 1, so compare years with a dot product, and normalise again after averaging.
+**Few labels?** Start with embeddings: no GPU, no imagery to prepare, no clouds. `recipes/geoai.py` does four jobs on an area of about 10 to 20 km:
+
+| Job | Command |
+|---|---|
+| Map classes from about 50 to 100 labels each | `classify --labels file --class-col name --year 2024` |
+| Find places like an example (quarries, ponds, plantations) | `similar --like LON LAT --year 2024` |
+| Find where land changed, with a list of places to check | `change --years 2018 2024` |
+| Group the land when there are no labels | `cluster --k 8 --year 2024` |
+
+In your own code use `eo.embeddings(grid, year)`. Use all 64 bands together. Vectors have length 1: compare with a dot product, and normalise again after averaging. Embeddings describe a whole year, so they cannot date an event or map a flood. For objects smaller than about 20 m (single buildings, trees) use higher-resolution imagery and a segmentation model.
 
 ## Common failures
 - Bands in the wrong order, or reflectance scaled 0-10000 where the model expects its own mean and standard deviation. Nothing errors; accuracy is just poor.
