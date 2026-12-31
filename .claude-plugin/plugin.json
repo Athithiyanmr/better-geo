@@ -1,7 +1,7 @@
 {
   "name": "better-geo",
   "displayName": "Better Geo",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Geospatial assistant for remote sensing, GeoAI, Python GIS and Earth Engine. Turns a plain request to improve a script into the specific fixes, looks up 2,100 datasets with open portals first, and runs ready-made analyses on open data.",
   "author": { "name": "Athithiyan" },
   "license": "MIT",

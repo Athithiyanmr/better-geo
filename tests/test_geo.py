@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "skills" / "gis" / "scripts"
+SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "skills" / "better-geo" / "scripts"
 sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent / "recipes")]
 import geo  # noqa: E402
 
@@ -138,6 +138,101 @@ class Check(unittest.TestCase):
             self.assertIn(want, out)
         self.assertIn("no geospatial library", subprocess.run([sys.executable, str(SCRIPTS / "geo.py"), "review", "-"], input="print(1)", capture_output=True, text=True).stdout)
 
+    def test_totals_and_counts_added_up_wrongly(self):
+        land, imerg, pop = "ee.ImageCollection('ECMWF/ERA5_LAND/HOURLY')", "ee.ImageCollection('NASA/GPM_L3/IMERG_V07')", "ee.ImageCollection('WorldPop/GP/100m/R2025A/v1/pop')"
+        region = "reduceRegion({reducer: ee.Reducer.sum(), geometry: a, scale: %s, maxPixels: 1e10})"
+        nc, tif = "import xarray as xr\nds = xr.open_dataset('era5-land_2023.nc')\n", "import rioxarray\npop = rioxarray.open_rasterio('ind_ppp_2020.tif', masked=True).squeeze()\n"
+        warp = "import rasterio\nfrom rasterio.warp import reproject, Resampling\nwith rasterio.open('worldpop_2020.tif') as src:\n    pop = src.read(1, masked=True)\n"
+        wrong = {
+            f"var r = {land}.filterDate('2023-12-03','2023-12-05').select('total_precipitation').sum();": "running total",
+            f"var c = {land}.select(['total_precipitation','runoff']);\nvar y = c.filterDate('2023-01-01','2024-01-01');\nvar t = y.reduce(ee.Reducer.sum());": "running total",
+            f"var r = {imerg}.filterDate('2023-12-03','2023-12-05').select('precipitation').sum();": "multiply by 0.5",
+            "var r = ee.ImageCollection('NASA/GLDAS/V021/NOAH/G025/T3H').select('Rainf_f_tavg').sum();": "10800 seconds",
+            "var r = ee.ImageCollection('TRMM/3B43V7').select('precipitation').sum();": "hours in its month",
+            f"var p = {pop}.filter(ee.Filter.eq('country','IND')).mosaic();\nvar e = p.updateMask(flood);\nprint(e.{region % 1000});": "116 times too low",
+            f"var SCALE = 10;\nvar p = ee.Image('JRC/GHSL/P2023A/GHS_POP/2020').select('population_count');\nprint(p.{region % 'SCALE'});": "100 times too high",
+            f"var p = ee.Image('CIESIN/GPWv411/GPW_Population_Density/gpw_v4_population_density_rev11_2020_30_sec');\nprint(p.{region % 1000});": "people per square km",
+        }
+        for script, want in wrong.items():
+            with self.subTest(script):
+                self.assertIn(want, problems(script, "js"))
+        for script, want in {
+            nc + "rain = ds.tp.sum('valid_time') * 1000": "ERA5-Land rain", nc + "day = ds['tp'].resample(time='1D').sum()": "ERA5-Land rain",
+            "import xarray as xr\nds = xr.open_dataset('reanalysis-era5-land-monthly-means.nc')\ny = ds.tp.groupby('time.year').sum()": "number of days",
+            "import xarray as xr\nds = xr.open_mfdataset('3B-HHR*.nc4')\nr = ds.precipitation.sum('time')": "0.5",
+            tif + "p = pop.rio.reproject_match(landcover)": "Resampling.sum", tif + "p = pop.rio.reproject('EPSG:32644', resolution=10)": "Resampling.sum",
+            tif + "p = pop.coarsen(x=10, y=10, boundary='trim').mean()": "Resampling.sum",
+            warp + "reproject(pop, out, src_transform=t, dst_transform=u, resampling=Resampling.average)": "Resampling.sum",
+            "import rasterio\nwith rasterio.open('hrsl_general.tif') as src:\n    small = src.read(1, out_shape=(100, 100))": "Resampling.sum",
+        }.items():
+            with self.subTest(script):
+                self.assertIn(want, problems(script))
+        right_js = [
+            f"var r = {land}.select('total_precipitation_hourly').sum();", f"var r = {land}.filter(ee.Filter.calendarRange(0, 0, 'hour')).select('total_precipitation').sum();",
+            f"var t = {land}.select('temperature_2m').mean();", f"var r = {imerg}.select('precipitation').sum().multiply(0.5);",
+            f"var r = {imerg}.select('precipitation').map(function(i) {{ return i.divide(2); }}).sum();", f"var r = {imerg}.select('precipitation').mean();",
+            "var r = ee.ImageCollection('JAXA/GPM_L3/GSMaP/v8/operational').select('hourlyPrecipRateGC').sum();", "var r = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY').select('precipitation').sum();",
+            "var r = ee.ImageCollection('ECMWF/ERA5/HOURLY').select('total_precipitation').sum();", "var r = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR').select('total_precipitation_sum').sum();",
+            f"var p = {pop}.mosaic();\nprint(p.{region % 100});", f"var p = {pop}.mosaic();\nprint(p.{region % '92.77'});",
+            f"var p = {pop}.mosaic();\nvar big = p.reduceResolution({{reducer: ee.Reducer.sum(), maxPixels: 1024}}).reproject({{crs: 'EPSG:4326', scale: 1000}});\nprint(big.{region % 1000});",
+            f"var p = {pop}.mosaic();\nvar lived = p.gt(0).multiply(ee.Image.pixelArea());\nprint(lived.{region % 1000});",
+            f"var p = ee.Image('CIESIN/GPWv411/GPW_Population_Density/x');\nvar n = p.multiply(ee.Image.pixelArea().divide(1e6));\nprint(n.{region % 1000});",
+            f"var p = {pop}.mosaic();\nvar w = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence').gt(50).multiply(ee.Image.pixelArea());\nprint(w.{region % 1000});",
+        ]
+        for script in right_js:
+            with self.subTest(script):
+                self.assertNotRegex(problems(script, "js"), "running total|is a rate|count per pixel|square km")
+        for script in (
+            nc + "rain = ds.tp.diff('time').sum('time')", nc + "rain = ds.tp.sel(time=ds.time.dt.hour == 0).sum('time')", nc + "t = ds.t2m.resample(time='1D').mean()",
+            "import xarray as xr\nds = xr.open_dataset('era5_2023.nc')\nr = ds.tp.resample(time='1D').sum()",
+            "import xarray as xr\nds = xr.open_mfdataset('3B-HHR*.nc4')\nr = (ds.precipitation * 0.5).sum('time')",
+            tif + "from rasterio.enums import Resampling\np = pop.rio.reproject_match(landcover, resampling=Resampling.sum)", tif + "rain = rain.rio.reproject_match(pop)",
+            tif + "p = pop.coarsen(x=10, y=10, boundary='trim').sum()", warp + "reproject(rain, out, src_transform=t, dst_transform=src.transform, resampling=Resampling.bilinear)",
+            "import rioxarray\nd = rioxarray.open_rasterio('ind_pop_density_2020.tif')\nd = d.rio.reproject('EPSG:32644')",
+        ):
+            with self.subTest(script):
+                self.assertNotRegex(problems(script), "running totals|hold a rate|people per pixel|number of days")
+
+    def test_a_review_leads_to_a_check_that_can_be_quoted(self):
+        run = lambda *args, code: subprocess.run([sys.executable, str(SCRIPTS / "geo.py"), *args], input=code, capture_output=True, text=True, encoding="utf-8").stdout.strip().splitlines()[-1]
+        good, bad = "import geopandas as gpd\ng = g.to_crs(32644)", "import geopandas as gpd\ng.to_crs(32644)"
+        self.assertTrue(run("review", "-", code=good).startswith("NEXT: "))
+        self.assertRegex(run("check", "-", code=good), r"^Better Geo \d+\.\d+\.\d+ check: 1 file, 0 to fix, 0 notes\.")
+        self.assertIn("1 to fix", run("check", "-", code=bad))
+
+    def test_one_version_everywhere(self):
+        root = SCRIPTS.parents[2]
+        for name in (".claude-plugin/plugin.json", "skills/better-geo/SKILL.md"):
+            self.assertIn(f'"{geo.VERSION}"', (root / name).read_text(encoding="utf-8"), name)
+
+    def test_the_skill_keeps_to_the_rules_of_every_platform(self):
+        import re
+        skill = SCRIPTS.parent
+        head, body = re.match(r"---\n(.*?)\n---\n(.*)", (skill / "SKILL.md").read_text(encoding="utf-8"), re.S).groups()
+        field = {k: v for k, v in re.findall(r"^([\w-]+): (.*)$", head, re.M)}
+        self.assertEqual(field["name"], skill.name)
+        self.assertLessEqual(len(field["description"]), 1024)
+        self.assertLessEqual(len(field["compatibility"]), 500)
+        self.assertNotIn(": ", field["description"])  # would need quotes in YAML
+        inside = [p for p in skill.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store"]
+        self.assertLess(len(inside), 100)
+        self.assertLessEqual({p.suffix for p in inside}, {".md", ".py", ".json", ".csv", ".txt", ".yaml"})
+        for text in [body] + [p.read_text(encoding="utf-8") for p in skill.glob("references/*.md")]:
+            self.assertNotIn("CLAUDE_", text)
+            for path in re.findall(r"`((?:references|scripts|recipes)/[\w./-]+\.\w+)`", text):
+                self.assertTrue((skill / path).exists(), path)
+
+    def test_downloads_match_the_skill(self):
+        import zipfile
+        root, skill = SCRIPTS.parents[2], SCRIPTS.parent
+        spec = importlib.util.spec_from_file_location("package", root / "tools" / "package.py")
+        package = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(package)
+        for name, inside in (("better-geo-skill.zip", "better-geo/"), ("better-geo-skill-gemini.zip", "")):
+            with zipfile.ZipFile(root / "dist" / name) as z:
+                self.assertEqual({n: z.read(n) for n in z.namelist()}, {inside + p.relative_to(skill).as_posix(): p.read_bytes() for p in package.files()}, name)
+        self.assertEqual((root / "dist" / "better-geo-one-file.md").read_text(encoding="utf-8"), package.one_file())
+
     def test_the_guides_follow_their_own_rules(self):
         import re
         for guide in (SCRIPTS.parent / "references").glob("*.md"):
@@ -203,7 +298,7 @@ class Recipes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run("recipe", "geoai", "--to", d)[0], 0)
             self.assertEqual({p.name for p in pathlib.Path(d).glob("*.py")}, {"geoai.py", "_learn.py", "eo.py"})
-            self.assertTrue((pathlib.Path(d) / "egm96_1deg.bin").exists())
+            self.assertTrue((pathlib.Path(d) / "egm96_1deg.csv").exists())
         self.assertIn("urban_heat", run("recipe")[1])
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "needs numpy")

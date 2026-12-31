@@ -30,7 +30,7 @@ EARTH_SEARCH = "https://earth-search.aws.element84.com/v1"
 PLANETARY = "https://planetarycomputer.microsoft.com/api/stac/v1"
 PLANETARY_TOKEN = "https://planetarycomputer.microsoft.com/api/sas/v1/token/"
 AEF = "https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/tge-labs/aef/v1/annual/"
-AGENT = {"User-Agent": "better-geo-plugin"}
+AGENT = {"User-Agent": "better-geo"}
 THREADS = 12
 
 CREDITS = {
@@ -343,7 +343,7 @@ def geoid(lon, lat):
     """Height of sea level above the WGS 84 ellipsoid in metres (EGM96, 1 degree table, good to a metre or two)."""
     import numpy as np
     from scipy.ndimage import map_coordinates
-    table = np.fromfile(pathlib.Path(__file__).with_name("egm96_1deg.bin"), "int8").reshape(181, 361).astype("float32")
+    table = np.loadtxt(pathlib.Path(__file__).with_name("egm96_1deg.csv"), "float32", delimiter=",")
     return map_coordinates(table, [90 - np.asarray(lat), np.asarray(lon) + 180], order=1, mode="nearest")
 
 

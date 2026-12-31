@@ -1,6 +1,6 @@
 {
   "name": "better-geo",
-  "description": "Geospatial assistant plugin",
+  "description": "Better Geo, a geospatial skill",
   "owner": { "name": "Athithiyan" },
   "plugins": [
     {

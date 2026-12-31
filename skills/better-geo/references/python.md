@@ -25,6 +25,8 @@ Install the whole stack from one channel, conda-forge or pip wheels. Mixing them
 - Align grids before raster arithmetic (`rio.reproject_match`). Categorical data uses nearest or mode, never bilinear.
 - `set_crs` labels, `to_crs` transforms. Using the wrong one moves the data.
 - Check `is_valid` before an overlay; repair with `make_valid()` and compare total area before and after.
+- Know what a value is before you add it. ERA5-Land hourly rain is a running total since 00 UTC (take the 00 UTC value, or `.diff`), IMERG is a rate (half-hourly mm/hr x 0.5), ERA5 monthly means are per day.
+- People and other counts: `resampling=Resampling.sum` when the pixel size changes, then compare the total before and after.
 - After any join, compare row counts: points on a shared edge match twice.
 - Slope and distance need a projected CRS with vertical and horizontal units the same.
 

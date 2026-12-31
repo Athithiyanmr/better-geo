@@ -1,0 +1,4 @@
+interface:
+  display_name: "Better Geo"
+  short_description: "Finds and fixes geospatial mistakes in one pass"
+  default_prompt: "Use $better-geo to improve this script."

@@ -14,7 +14,7 @@ import re
 import tarfile
 import urllib.request
 
-DATA = pathlib.Path(__file__).resolve().parent.parent / "skills" / "gis" / "data"
+DATA = pathlib.Path(__file__).resolve().parent.parent / "skills" / "better-geo" / "data"
 STAC = "https://storage.googleapis.com/earthengine-stac/catalog/catalog.json"
 ALGORITHMS = "https://raw.githubusercontent.com/google/earthengine-api/master/python/ee/tests/algorithms.json"
 AWS = "https://codeload.github.com/awslabs/open-data-registry/tar.gz/refs/heads/main"
@@ -46,8 +46,7 @@ def flat(text, limit):
 
 def write(name, rows):
     with open(DATA / name, "w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.write("[\n" + ",\n".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rows) + "\n]\n")  # one record a line
     print(f"{name}: {len(rows)} rows, {(DATA / name).stat().st_size // 1024} KB")
 
 
@@ -109,7 +108,7 @@ def gee():
                 else:
                     level += [l["href"] for l in doc["links"] if l["rel"] == "child"]
             queue = level
-    write("gee_datasets.jsonl", sorted(found, key=lambda r: r["id"]))
+    write("gee_datasets.json", sorted(found, key=lambda r: r["id"]))
 
 
 def functions():
@@ -128,7 +127,7 @@ def functions():
             row["dep"] = flat(a["deprecated"], 120) if isinstance(a["deprecated"], str) else "deprecated"
         rows.append(row)
         seen.add(name)
-    write("ee_functions.jsonl", rows)
+    write("ee_functions.json", rows)
     # every public name of each client class, so the checker knows what exists
     names = {}
     for cls_name, cls in inspect.getmembers(ee, inspect.isclass):
@@ -151,7 +150,7 @@ def crs():
             continue
         a = c.area_of_use
         rows.append([int(c.code), c.name, kind[0], round(a.west, 2), round(a.south, 2), round(a.east, 2), round(a.north, 2), flat(a.name, 90)])
-    write("crs.jsonl", rows)
+    write("crs.json", rows)
 
 
 def aws():
@@ -174,7 +173,7 @@ def aws():
                          "d": flat(d.get("Description"), 260), "lic": flat(str(d.get("License") or ""), 140),
                          "upd": flat(str(d.get("UpdateFrequency") or ""), 60),
                          "url": f"https://registry.opendata.aws/{slug}/", "res": res})
-    write("aws_datasets.jsonl", sorted(rows, key=lambda r: r["id"]))
+    write("aws_datasets.json", sorted(rows, key=lambda r: r["id"]))
 
 
 def open_collections():
@@ -200,11 +199,11 @@ def open_collections():
                    "d": flat(c.get("msft:short_description") or c.get("description"), 260), "b": bands[:60], "lic": None if c.get("license") in ("proprietary", "various") else c.get("license"),
                    "acc": "requester pays" if pays else "account needed" if c.get("msft:requires_account") else None}
             rows.append({k: v for k, v in row.items() if v not in (None, "", [])})
-    write("open_collections.jsonl", sorted(rows, key=lambda r: r["id"]))
+    write("open_collections.json", sorted(rows, key=lambda r: r["id"]))
 
 
 if __name__ == "__main__":
     DATA.mkdir(exist_ok=True)
     for step in (gee, functions, crs, aws, open_collections):
         step()
-    (DATA / "BUILT").write_text(datetime.date.today().isoformat() + "\n")
+    (DATA / "built.txt").write_text(datetime.date.today().isoformat() + "\n")

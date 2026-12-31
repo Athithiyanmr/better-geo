@@ -51,6 +51,8 @@ areas = (ee.Image.pixelArea().divide(1e4).addBands(classes)
 - `Export.image` defaults to 1000 m and 1e8 pixels. Set `scale`, `region`, `crs` and `maxPixels`.
 - A composite (`median`, `mosaic`, `mean`) has a 1-degree WGS 84 default projection. For terrain or focal steps, call `setDefaultProjection` with the source projection first.
 - Resampling is nearest neighbour. Call `resample('bilinear')` on continuous source images before reprojecting, and use `reduceResolution` when going coarser.
+- Adding counts such as WorldPop at a coarser `scale` averages them first: 100 m people summed at 1000 m come out about 100 times too low. Use the dataset's own scale, or `reduceResolution` with a sum reducer.
+- `ECMWF/ERA5_LAND/HOURLY` flux bands are running totals since 00 UTC: use the `_hourly` bands. IMERG is in mm/hr, half-hourly: multiply the sum by 0.5.
 - `filterDate` excludes its end date.
 - Sentinel-1 GRD is in dB. Average in linear power: `10 ** (dB / 10)`, average, then `10 * log10`.
 - An empty collection gives a zero-band image, and the error appears later and elsewhere. Check `size()` first.

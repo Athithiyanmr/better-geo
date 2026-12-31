@@ -8,7 +8,7 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/skills/gis/scripts/geo.py", "hook"],
+            "args": ["${CLAUDE_PLUGIN_ROOT}/skills/better-geo/scripts/geo.py", "hook"],
             "timeout": 15
           }
         ]

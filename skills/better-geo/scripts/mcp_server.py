@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional MCP server (stdio, standard library only) for apps that do not load Claude Code plugins.
+"""Optional MCP server (stdio, standard library only) for apps that support MCP but not skills.
 
 It offers one tool that takes the same commands as geo.py, so it adds very little to the model's context.
 """
@@ -46,7 +46,7 @@ def answer(msg):
     method = msg.get("method")
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
-                "serverInfo": {"name": "better-geo", "version": "0.1.0"}}
+                "serverInfo": {"name": "better-geo", "version": geo.VERSION}}
     if method == "tools/list":
         return {"tools": [TOOL]}
     if method == "tools/call":

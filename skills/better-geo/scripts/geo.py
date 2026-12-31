@@ -24,16 +24,17 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geocheck import GEO_HINT, Checker, load_code  # noqa: E402
 
+VERSION = "0.3.0"
 DATA = pathlib.Path(__file__).resolve().parent.parent / "data"
 
 
 def rows(name):
     with open(DATA / name, encoding="utf-8") as f:
-        return [json.loads(line) for line in f]
+        return json.load(f)
 
 
 def built():
-    return (DATA / "BUILT").read_text().strip()
+    return (DATA / "built.txt").read_text().strip()
 
 
 def cut(text, n):
@@ -92,7 +93,7 @@ def words(text):
 
 def search(query, source=None, at=None, max_gsd=None, year=None, n=5):
     terms = [(w, SYNONYMS.get(w, w)) for w in words(query)]
-    docs = [d for name in ("gee_datasets", "portals", "open_collections", "aws_datasets") for d in rows(name + ".jsonl")]
+    docs = [d for name in ("gee_datasets", "portals", "open_collections", "aws_datasets") for d in rows(name + ".json")]
     fields = []
     for d in docs:
         fields.append((
@@ -143,7 +144,7 @@ def search(query, source=None, at=None, max_gsd=None, year=None, n=5):
     return [d for _, d in out[:n]]
 
 
-TABLES = {"aws": "aws_datasets.jsonl", "portal": "portals.jsonl", "open": "portals.jsonl", "pc": "open_collections.jsonl", "es": "open_collections.jsonl"}
+TABLES = {"aws": "aws_datasets.json", "portal": "portals.json", "open": "portals.json", "pc": "open_collections.json", "es": "open_collections.json"}
 APIS = {"pc": "https://planetarycomputer.microsoft.com/api/stac/v1", "es": "https://earth-search.aws.element84.com/v1"}
 
 
@@ -173,14 +174,14 @@ def cmd_data(a):
 # ------------------------------------------------------------- dataset detail
 def cmd_dataset(a):
     place = a.id.partition(":")[0]
-    name = TABLES.get(place, "gee_datasets.jsonl")
+    name = TABLES.get(place, "gee_datasets.json")
     table = {d["id"]: d for d in rows(name)}
     d = table.get(a.id) or next((v for k, v in table.items() if k.lower() == a.id.lower()), None)
     if not d:
         import difflib
         print(f"Unknown id '{a.id}'. Closest: " + (", ".join(difflib.get_close_matches(a.id, table, 4, 0.5)) or "none; try 'data'"))
         return 1
-    if name in ("aws_datasets.jsonl", "portals.jsonl"):
+    if name in ("aws_datasets.json", "portals.json"):
         for key, value in d.items():
             print(f"{key}: {value if not isinstance(value, list) else json.dumps(value)}")
         return 0
@@ -239,7 +240,7 @@ def live_end(dataset_id):
 # ------------------------------------------------------- Earth Engine functions
 def cmd_fn(a):
     import difflib
-    table = {f["n"]: f for f in rows("ee_functions.jsonl")}
+    table = {f["n"]: f for f in rows("ee_functions.json")}
     want = a.name[3:] if a.name.startswith("ee.") else a.name
     hits = [n for n in table if n.lower() == want.lower()] or [n for n in table if n.lower().split(".")[-1] == want.lower()]
     if not hits:
@@ -276,7 +277,7 @@ def utm(lon, lat):
 
 
 def cmd_crs(a):
-    table = rows("crs.jsonl")
+    table = rows("crs.json")
     show = lambda r: print(f"EPSG:{r[0]} {r[1]} ({'projected' if r[2] == 'p' else 'geographic'}) | {r[7]} | {r[3]},{r[4]},{r[5]},{r[6]}")
     try:
         nums = [float(v) for v in re.split(r"[,\s]+", " ".join(a.where).strip()) if v]
@@ -320,7 +321,7 @@ def cmd_crs(a):
 
 # ----------------------------------------------------------------------- check
 def checker():
-    return Checker({d["id"]: d for d in rows("gee_datasets.jsonl")}, json.loads((DATA / "ee_client.json").read_text()), built())
+    return Checker({d["id"]: d for d in rows("gee_datasets.json")}, json.loads((DATA / "ee_client.json").read_text()), built())
 
 
 def pasted():
@@ -353,18 +354,21 @@ def cmd_review(a):
         print("SETTLE THESE BY READING THE SCRIPT (nothing in it shows they were handled)")
         for text in r["look"]:
             print("  - " + text)
+    print("NEXT: unless only a review was asked for, fix all of this in one reply, save the new version, run `check` on it, and end the reply with the last line it prints.")
     return 0
 
 
 def cmd_check(a):
-    c, worst = checker(), 0
+    c, worst, left, notes = checker(), 0, 0, 0
     for path in a.files:
         found = c.run(*(pasted() if path == "-" else load_code(path)))
         for line, level, message in found:
             print(f"{path}:{line} {level} {message}")
             worst = max(worst, level == "ERROR")
+            left, notes = left + (level != "INFO"), notes + (level == "INFO")
         if not found:
             print(f"{path}: no known problem found")
+    print(f"Better Geo {VERSION} check: {len(a.files)} file{'s' * (len(a.files) != 1)}, {left} to fix, {notes} note{'s' * (notes != 1)}. It knows common mistakes, not all.")
     return worst
 
 
@@ -456,7 +460,7 @@ def cmd_recipe(a):
     for path in (found[a.name], RECIPES / "_learn.py", RECIPES / "landcover.py", RECIPES.parent / "scripts" / "eo.py"):
         if path.stem in (a.name, "eo") or f"import {path.stem}" in found[a.name].read_text(encoding="utf-8"):
             shutil.copy(path, folder / path.name)
-    shutil.copy(RECIPES.parent / "scripts" / "egm96_1deg.bin", folder)  # sea level table that eo.py reads
+    shutil.copy(RECIPES.parent / "scripts" / "egm96_1deg.csv", folder)  # sea level table that eo.py reads
     print(f"{folder}: {', '.join(sorted(p.name for p in folder.glob('*.py')))}\nrun: pip install numpy scipy rasterio matplotlib scikit-learn pyarrow && python3 {found[a.name].name} --help")
     return 0
 
